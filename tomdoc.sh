@@ -5,6 +5,10 @@
 #/     --version                show version
 #/     -t, --text               produce plain text (default format)
 #/     -m, --markdown           produce markdown
+#/     -g, --github-links       Check if shell script exists in a GitHub repo.
+#/                              If it does, add markdown hyperlink to function name headings
+#/                              with URL to function declaration line number in shell script
+#/                              on GitHub (markdown mode only, requires Git installation).
 #/     -a, --access <level>     filter by access level
 #/
 #/ Parse TomDoc'd shell scripts and generate pretty documentation from it.
@@ -19,6 +23,7 @@ test -n "$TOMDOCSH_DEBUG" && set -x
 TOMDOCSH_VERSION="0.1.10"
 
 generate=generate_text
+github_links=false
 access=
 
 while test "$#" -ne 0; do
@@ -37,6 +42,10 @@ while test "$#" -ne 0; do
         ;;
     -m | --m | --ma | --mar | --mark | --markd | --markdo | --markdow | --markdown)
         generate=generate_markdown
+        shift
+        ;;
+    -g | --g | --gi | --git | --gith | --githu | --github | --github- | --github-l | github-li | github-lin | github-link | github-links)
+        github_links=true
         shift
         ;;
     -a | --a | --ac | --acc | --acce | --acces | --access)
@@ -130,10 +139,16 @@ EOF
 #
 # $1 - Function or variable name
 # $2 - TomDoc string
+# $3 - Line number of function or variable declaration (optional)
+# $4 - GitHub repo URL of script file (optional)
 #
 # Returns nothing.
 generate_markdown() {
-    printf "%s\n" '`'"$1"'`'
+    if test -n "$3" && test -n "$4"; then
+        printf "%s\n" '[`'"$1"'`]'"($4#L$3)"
+    else
+        printf "%s\n" '`'"$1"'`'
+    fi
     printf "%s" " $1 " | tr -c - -
     printf "\n\n"
 
@@ -244,10 +259,14 @@ parse_code() {
 # Read lines from stdin, look for TomDoc'd shell functions and variables, and
 # pass them to a generator for formatting.
 #
+# $1 - GitHub repo URL of script file (optional)
+#
 # Returns nothing.
 parse_tomdoc() {
     doc=
+    line_num=0
     while read -r line; do
+        line_num=$((line_num+1))
         case "$line" in
         '# shellcheck'*)
             continue
@@ -271,7 +290,11 @@ parse_tomdoc() {
                     esac
 
                 name="$(printf "%s" "$line" | parse_code)"
-                test -n "$name" && "$generate" "$name" "$doc"
+                if $github_links; then
+                    test -n "$name" && "$generate" "$name" "$doc" "$line_num" "$1"
+                else
+                    test -n "$name" && "$generate" "$name" "$doc"
+                fi
             }
             doc=
             ;;
@@ -279,6 +302,45 @@ parse_tomdoc() {
     done
 }
 
-cat -- "$@" | parse_tomdoc
+if $github_links; then
+    cwd=$(pwd)
+    for file in "$@"; do
+        file_url=
+        if cd "$(dirname "$file")"; then
+            if git rev-parse --is-inside-work-tree 1>/dev/null; then
+                file_name=$(basename "$file")
+                file_dir=$(pwd)
+
+                repo_root=$(git rev-parse --show-toplevel)
+                repo_root_unixfied_windows_prefix=$(printf "%s" "$repo_root" | sed -r "s|^([A-Z]):/|/\L\1/|")
+                repo_subdir=$(printf "%s" "$file_dir" | sed -e "s|^$repo_root||" -e "s|^$repo_root_unixfied_windows_prefix||")
+
+                remote_url=$(git config --get remote.origin.url)
+                repo_url="$remote_url"
+                # Remove possible SSH prefix in Git SSH URL
+                repo_url=$(printf "%s" "$repo_url" | sed "s|^ssh://||")
+                if echo "$repo_url" | grep -q "^[^:/]*@"; then
+                    # Handling Git SSH URL
+                    if ! printf "%s" "$repo_url" | grep -q ":[0-9]*/"; then
+                        # SSH port not specified, so convert colon to slash
+                        repo_url=$(printf "%s" "$repo_url" | sed "s|:|/|")
+                    fi
+                    # Convert from SSH to HTTPS scheme
+                    repo_url=$(printf "%s" "$repo_url" | sed "s|^[^:/]*@|https://|")
+                fi
+                # Remove .git suffix
+                repo_url=$(printf "%s" "$repo_url" | sed "s|\.[^/]*$||")
+
+                branch_name=$(git rev-parse --abbrev-ref HEAD)
+
+                file_url="$repo_url/blob/$branch_name$repo_subdir/$file_name"
+            fi
+            cd "$cwd"
+        fi
+        cat -- "$file" | parse_tomdoc "$file_url"
+    done
+else
+    cat -- "$@" | parse_tomdoc
+fi
 
 :
